@@ -1,7 +1,6 @@
 [README.md](https://github.com/user-attachments/files/37010128/README.md)
 # Stacking Bond Scheduling Algorithm — Workflow and Function Guide
 
-> Corresponds to the Stacking Bond section (RFP 2.1.5) of the design document *GTX FSO Project Design Specification - Litho - V0.1*.
 > This document explains the overall execution flow of the algorithm, the functions invoked at each stage, and the mapping between the code and the mathematical model.
 
 ## Table of Contents
