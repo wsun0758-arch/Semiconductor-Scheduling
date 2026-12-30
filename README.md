@@ -1,257 +1,283 @@
-[README.md](https://github.com/user-attachments/files/36973869/README.md)
-# Stacking Bond 排程算法 — 流程与函数说明
+[README.md](https://github.com/user-attachments/files/37010128/README.md)
+# Stacking Bond Scheduling Algorithm — Workflow and Function Guide
 
-> 本文说明整个算法的执行流程、每个阶段调用了哪些函数、以及代码与数学模型的对应关系。
+> Corresponds to the Stacking Bond section (RFP 2.1.5) of the design document *GTX FSO Project Design Specification - Litho - V0.1*.
+> This document explains the overall execution flow of the algorithm, the functions invoked at each stage, and the mapping between the code and the mathematical model.
 
-## 目录
-1. [一句话概述](#一句话概述)
-2. [整体流程图](#整体流程图)
-3. [各阶段详解与函数清单](#各阶段详解与函数清单)
-4. [数学模型与代码对应表](#数学模型与代码对应表)
-5. [关键业务规则](#关键业务规则)
-6. [配置项](#配置项)
-7. [与 Litho 主排程的接入](#与-litho-主排程的接入)
+## Table of Contents
 
----
-
-## 一句话概述
-
-把每个 Lot 的 **Stacking Bond Group**（多层需同机台连续加工的工艺段）在首个绑定站点分配给候选机台，使各机台未来 T 天（T = max(30, max CT)，不设上限）的负载均衡（Load Balance）；结果行（不落中间表）在解解释阶段直接按两张 UI 展示表行形状生成，按 `stacking.bond.result.mode` 开关二选一落库到 `UI_STACKING_BOND_DAY_LOAD` / `UI_STACKING_BOND_BIND_DETAIL`（direct=算法内直接落库 / message=发消息由 fso-job 监听落库，落库统一在 `StackingBondUiTableWriter` 仅补列），其中状态为"decision"的行作为 runpath constraint 接入 Litho 主排程。
+1. [One-Line Summary](#one-line-summary)
+2. [Overall Flowchart](#overall-flowchart)
+3. [Stage-by-Stage Details and Function Inventory](#stage-by-stage-details-and-function-inventory)
+4. [Mathematical Model and Code Mapping](#mathematical-model-and-code-mapping)
+5. [Key Business Rules](#key-business-rules)
+6. [Configuration Items](#configuration-items)
+7. [Integration with Litho Master Scheduling](#integration-with-litho-master-scheduling)
+8. [Testing](#testing)
 
 ---
 
-## 整体流程图
+## One-Line Summary
 
-```
-AlgorithmTaskExecutor（定时任务 / 手动触发，按 @Model("stackingBond") 自动分流）
+Assigns each lot's **Stacking Bond Group** (a multi-layer process segment requiring continuous processing on the same machine) to candidate machines at its first binding station to achieve **Load Balance** across machines over the next $T$ days ($T = \max(30, \max \text{CT})$, with no upper limit). Result rows (without intermediate staging tables) are generated directly in the row shape of the two UI display tables during solution interpretation, and persisted to `UI_STACKING_BOND_DAY_LOAD` / `UI_STACKING_BOND_BIND_DETAIL` based on the `stacking.bond.result.mode` toggle (`direct` = persisted directly inside the algorithm; `message` = published as a message and persisted by an `fso-job` listener; persistence is unified in `StackingBondUiTableWriter`, which only populates supplementary columns). Rows with status `"decision"` are fed into the Litho master scheduler as runpath constraints.
+
+---
+
+## Overall Flowchart
+
+```text
+AlgorithmTaskExecutor (Scheduled job / manual trigger, auto-routed by @Model("stackingBond"))
         │
         ▼
-┌─ 阶段0 模型入口 ────────────────────────────────────────────────┐
-│ StackingBondModel.run(TaskInfo)                                  │
-│   ① MDC / DataManager 会话初始化（照 LithoSchedulingModel 模板）   │
-│   ② input = preprocessor.build(taskInfo, dm)   ← 前处理           │
-│   ③ schedulingTime 兜底（日期锚点，不入库）                        │
+┌─ Stage 0  Model Entry Point ──────────────────────────────────────┐
+│ StackingBondModel.run(TaskInfo)                                   │
+│   ① Initialize MDC / DataManager session (LithoSchedulingModel    │
+│      template)                                                    │
+│   ② input = preprocessor.build(taskInfo, dm)   ← Preprocessing    │
+│   ③ schedulingTime fallback (date anchor, not persisted)          │
 │   ④ objectLoader = StackingBondScheduler.mainScheduler(input)     │
-│   ⑤ 校验 input.status == SUCCESS，失败 → Abnormal                 │
-│   ⑥ 结果行按 stacking.bond.result.mode 开关：                      │
-│      direct → uiTableWriter.write(同事务写 UI 两表)               │
-│      message(默认) → 发布结果消息(fso-job 监听落库)               │
+│   ⑤ Verify input.status == SUCCESS; on failure → Abnormal         │
+│   ⑥ Persist result rows by stacking.bond.result.mode toggle:      │
+│      direct → uiTableWriter.write (same tx writes both UI tables) │
+│      message (default) → publish result message (fso-job listens) │
 └───────────────────────────────────────────────────────────────────┘
         │④
         ▼
-┌─ 阶段1 入参装载 ────────────────────────────────────────────────┐
+┌─ Stage 1  Input Loading ──────────────────────────────────────────┐
 │ StackingBondScheduler.mainScheduler(input)                        │
-│   StackingBondObjectLoader(input)  ← 构造函数内完成全部归一化      │
-│     · normalizeHorizon()      推演周期兜底下限 30（不设上限）     │
-│     · loadGroups()            逐 lot 遍历 group                   │
-│        · 候选机台直接取前处理给定值（group.candidateEqps）          │
-│        · 已绑 group 候选收缩为 [boundEqp]（不在候选则补入）          │
-│        · 汇总 group 天片数（各 layer 按天取片数，跨天已由前处理分割） │
-│     · loadFreeLayers()        逐 lot 遍历 free layer（同构）       │
-│     · addCandidateEqps()      候选补入总机台集（保证 L_jt 稠密）    │
-│     · toIntPcs()              片数防御性取整（floor）              │
+│   StackingBondObjectLoader(input)  ← All normalization in ctor    │
+│     · normalizeHorizon()      Horizon floor 30 (no upper limit)   │
+│     · loadGroups()            Iterate groups per lot              │
+│        · Candidate eqps taken directly from preprocessing         │
+│          (group.candidateEqps)                                    │
+│        · Bound group candidates shrink to [boundEqp] (added if    │
+│          not present in candidates)                               │
+│        · Aggregate group daily wafer counts (cross-day splitting  │
+│          already handled by preprocessing)                        │
+│     · loadFreeLayers()        Iterate free layers per lot (same)  │
+│     · addCandidateEqps()      Add candidates to eqp set (keeps    │
+│                               L_jt dense)                         │
+│     · toIntPcs()              Defensive integer rounding (floor)  │
 └───────────────────────────────────────────────────────────────────┘
         │
         ▼
-┌─ 阶段2 MIP 建模 + 三轮 Lexicographic 求解 ───────────────────────┐
+┌─ Stage 2  MIP Modeling + 3-Round Lexicographic Solve ─────────────┐
 │ StackingBondEngine.run()                                          │
-│   createSolver()          MPSolver 创建：SCIP 优先，降级 CBC        │
-│   setIndexer()            ModelIndex.buildIndex()（天数数组/上界）  │
-│   （groups 与 freeLayers 均空 → 短路返回成功）                      │
-│   setVariables()          ModelVariables.buildVariables()          │
-│   setRules()              ModelRules 三条约束                      │
-│   setObjectives()         实例化 ModelObjectives                   │
-│   buildObjectiveAux()     min/max 线性化辅助约束                   │
+│   createSolver()          Create MPSolver: SCIP first, fallback   │
+│                           to CBC                                  │
+│   setIndexer()            ModelIndex.buildIndex() (days / bounds) │
+│   (Both groups & freeLayers empty → short-circuit return success) │
+│   setVariables()          ModelVariables.buildVariables()         │
+│   setRules()              Three constraints in ModelRules         │
+│   setObjectives()         Instantiate ModelObjectives             │
+│   buildObjectiveAux()     min/max linearization auxiliary rules   │
 │                                                                   │
-│   Round1  O1 全线负载均衡:                                          │
+│   Round1  O1 Overall Line Load Balance:                           │
 │     objOverallBalance() → solveRound("round1")                    │
-│     o1UpperBoundConstraint(o1*)  ← 固定 O1 最优上界                │
-│   Round2  O2 峰值负载:                                             │
+│     o1UpperBoundConstraint(o1*)  ← Fix optimal O1 upper bound     │
+│   Round2  O2 Peak Load:                                           │
 │     objPeakLoad() → solveRound("round2")                          │
 │     o2UpperBoundConstraint(o2*)                                   │
-│   Round3  O3 每日负载均衡:                                          │
+│   Round3  O3 Daily Load Balance:                                  │
 │     objDailyBalance() → solveRound("round3")                      │
-│   （第 2/3 轮失败 → 回退保留上一轮解，不中断）                        │
-│   ModelSolutions.interpretSolutions()  ← 阶段3                    │
+│   (Round 2/3 failure → roll back to previous round's solution)    │
+│   ModelSolutions.interpretSolutions()  ← Stage 3                  │
 └───────────────────────────────────────────────────────────────────┘
         │
         ▼
-┌─ 阶段3 解解释（X/Y 变量值 → UI 行形状结果 DTO）─────────────────────┐
+┌─ Stage 3  Solution Interpretation (X/Y → UI Row-Shaped DTOs) ─────┐
 │ ModelSolutions.interpretSolutions()                               │
-│   interpretAssignments()    X/Y 求解值回写 assignedEqp             │
-│   buildBondRows()           StackingBondDayLoadRow 行（=DAY_LOAD 行形状）│
-│      每 (机台, 等值负载段) 一行：(机台,天) 跨 lot 聚合分项            │
-│      → 相邻等值天合并；HAS_NEW_SEGMENT 标段首                        │
-│      状态规则 groupStatusMap()：                                    │
-│        已绑机台     → bound                                         │
-│        最早未绑 group → decision（唯一接入 runpath 的来源）          │
-│        其余未绑 group → pending（投影分配，仅用于负载展示）          │
-│        free layer     → free                                       │
-│   buildLoadRows()           StackingBondBindRow 行（=BIND_DETAIL │
-│      行形状）每 (段, 机台) 一行：主机台/投影行 + 候选行              │
-│   logSolutionStats()        求解统计日志（O1/O2/O3 实际值）          │
+│   interpretAssignments()    Write X/Y values back to assignedEqp  │
+│   buildBondRows()           StackingBondDayLoadRow (=DAY_LOAD)    │
+│      One row per (eqp, equal-load segment): aggregate (eqp, day)  │
+│      across lots → merge adjacent equal-load days;                │
+│      HAS_NEW_SEGMENT marks segment start                          │
+│      Status rules groupStatusMap():                               │
+│        Bound eqp               → bound                            │
+│        Earliest unbound group  → decision (only runpath source)   │
+│        Other unbound groups    → pending (projected load display) │
+│        Free layer              → free                             │
+│   buildLoadRows()           StackingBondBindRow (=BIND_DETAIL)    │
+│      One row per (segment, eqp): primary/projected + candidates   │
+│   logSolutionStats()        Log actual O1/O2/O3 values            │
 └───────────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 各阶段详解与函数清单
+## Stage-by-Stage Details and Function Inventory
 
-### 阶段0：模型入口 `model/StackingBondModel.java`
+### Stage 0: Model Entry Point `model/StackingBondModel.java`
 
-| 函数 | 说明 |
+| Method | Description |
 |---|---|
-| `run(TaskInfo)` | 唯一对外入口。implements `OrtoolsModel`，由 `AlgorithmTaskExecutor` 按 `@Model("stackingBond")` 注解自动分流调用，无需改 executor。taskInfo 为 null 时返回 `Abnormal` |
-| （run 内部）`preprocessor.build(taskInfo, dm)` | 调用前处理构建入参（见 `StackingBondPreprocessorImpl`，5 步实现） |
-| （run 内部）结果落库 | 按 `stacking.bond.result.mode` 开关：direct → `uiTableWriter.write(message)`（同事务写 UI 两表）；message（默认）→ `messageBuffer.publishMessage(message, errorHandler)` 由 fso-job 监听落库（见阶段4） |
-| （run 内部）MDC / `DataManager` 初始化与清理 | 与 `LithoSchedulingModel.run` 完全一致的会话管理模板 |
+| `run(TaskInfo)` | The sole external entry point. Implements `OrtoolsModel` and is automatically routed by `AlgorithmTaskExecutor` via `@Model("stackingBond")`, with no changes needed to the executor. Returns `Abnormal` when `taskInfo` is `null`. |
+| *(inside `run`)* `preprocessor.build(taskInfo, dm)` | Invokes preprocessing to build input data (see `StackingBondPreprocessorImpl`, implemented in 5 steps). |
+| *(inside `run`)* Result persistence | Controlled by `stacking.bond.result.mode`: `direct` → `uiTableWriter.write(message)` (writes both UI tables in one transaction); `message` (default) → `messageBuffer.publishMessage(message, errorHandler)` for `fso-job` to listen and persist (see Stage 4). |
+| *(inside `run`)* MDC / `DataManager` setup & cleanup | Uses the exact same session-management template as `LithoSchedulingModel.run`. |
 
-### 阶段1：入参装载 `port/StackingBondObjectLoader.java` + `application/StackingBondScheduler.java`
+### Stage 1: Input Loading `port/StackingBondObjectLoader.java` + `application/StackingBondScheduler.java`
 
-| 类.函数 | 说明 |
+| Class.Method | Description |
 |---|---|
-| `StackingBondScheduler.mainScheduler(input)` | 静态入口：new ObjectLoader → new Engine → engine.run()；求解失败将 `input.status` 置 `FAILED`，返回装载器（含结果行容器） |
-| `StackingBondObjectLoader(...)`（构造） | 全部归一化在此完成 |
-| `normalizeHorizon(int)` | 推演周期兜底：<30 兜底 30，不设上限（T = max(30, max CT)） |
-| `loadGroups(lot)` | 逐 group：前处理给定候选 → 已绑收缩/补入 → 天片数汇总（lot 不同 layer 不会同天加工，直接按天取片数、同天冲突告警）；候选空或无正片数天则剔除并告警 |
-| `loadFreeLayers(lot)` | free layer 同构处理 |
-| （已移除） | group 候选机台由前处理给定（`StackingBondGroupInput.candidateEqps`），不再从各层候选取交集 |
-| `addCandidateEqps(candidates)` | 候选补入总机台集 eqpIds，保证负载目标按全部机台计算 |
-| `toIntPcs(double)` | 片数取整（前处理已保证按占用比例累计取整、余数归末日的整数拆分，此处兜底） |
+| `StackingBondScheduler.mainScheduler(input)` | Static entry point: creates `ObjectLoader` → creates `Engine` → runs `engine.run()`. On solve failure, sets `input.status` to `FAILED` and returns the loader (including result-row containers). |
+| `StackingBondObjectLoader(...)` *(constructor)* | Performs all normalization. |
+| `normalizeHorizon(int)` | Horizon floor fallback: values $< 30$ are floored to $30$, with no upper limit ($T = \max(30, \max \text{CT})$). |
+| `loadGroups(lot)` | Per group: takes preprocessing-supplied candidates → shrinks/adds bound eqp → aggregates daily wafer counts (different layers of the same lot are never processed on the same day; counts are mapped directly by day with warnings on same-day conflicts). Drops groups with empty candidates or no positive wafer-count days and logs a warning. |
+| `loadFreeLayers(lot)` | Isomorphic handling for free layers. |
+| *(removed)* | Group candidate machines are supplied directly by preprocessing (`StackingBondGroupInput.candidateEqps`) instead of intersecting layer candidates. |
+| `addCandidateEqps(candidates)` | Adds candidates to the global machine set `eqpIds` so load objectives are computed over all machines. |
+| `toIntPcs(double)` | Wafer-count rounding (preprocessing already splits integers via cumulative floor by occupancy ratio with remainder assigned to the last day; this acts as a fallback). |
 
-> **入参对象（`port/StackingBondInputData` 等 6 个类）**：`dayWaferCounts`（day→片数）就是前处理 Step 1 时间分组的**完整产物**（含跨天分割），`dayReticleId`（day→该天所用 reticle）与片数同步落天；算法引擎**零时间推演逻辑**。前处理职责（可绑机台判定、CT 计算、时间分组）见 `StackingBondPreprocessor` 接口 Javadoc，实现见 `StackingBondPreprocessorImpl`。
+> **Input objects (`port/StackingBondInputData` and 5 related classes)**: `dayWaferCounts` (`day -> wafer count`) is the complete output of preprocessing Step 1 time bucketing (including cross-day splitting), and `dayReticleId` (`day -> reticle used on that day`) is bucketed alongside wafer counts. The algorithm engine contains **zero time-projection logic**. For preprocessing responsibilities (bindable-machine determination, CT calculation, time bucketing), see the `StackingBondPreprocessor` interface Javadoc and `StackingBondPreprocessorImpl`.
 
-### 阶段2：建模与求解 `engine/StackingBondEngine.java` + `engine/mip/` 四件套
+### Stage 2: Modeling and Solving `engine/StackingBondEngine.java` + `engine/mip/` Four Components
 
-**引擎主管线**
+**Engine Pipeline**
 
-| 函数 | 说明 |
+| Method | Description |
 |---|---|
-| `run()` | 主管线：建求解器 → 四件套 → 三轮 lexicographic 求解 → 解解释 |
-| `createSolver()` | `MPSolver.createSolver(STACKING_BOND_SOLVER)`，SCIP 不可用降级 CBC，均不可用置 FAILED |
-| `setIndexer()` / `setVariables()` / `setRules()` / `setObjectives()` | 四件套实例化（照 Litho CpModelBase 管线结构，但基于 MPSolver 自建） |
-| `solveRound(roundName)` | 单轮求解：`setTimeLimit(min(单轮上限20s, 总预算60s剩余))` → `solver.solve()`；`OPTIMAL/FEASIBLE` 判成功并快照变量值，`INFEASIBLE/UNKNOWN` 返回失败 |
-| `snapshotSolution()` | 快照最近成功解的变量值（失败轮不清空，保证解释始终用有效解） |
-| `remainingBudgetSeconds()` | 总预算 `STACKING_BOND_TOTAL_TIME_LIMITS` 的剩余秒数 |
+| `run()` | Main pipeline: create solver → build four modeling components → run 3-round lexicographic solve → interpret solution. |
+| `createSolver()` | `MPSolver.createSolver(STACKING_BOND_SOLVER)`; prefers SCIP, falls back to CBC, and sets `FAILED` if neither is available. |
+| `setIndexer()` / `setVariables()` / `setRules()` / `setObjectives()` | Instantiates the four components (mirrors the `CpModelBase` pipeline structure in Litho, built on `MPSolver`). |
+| `solveRound(roundName)` | Single-round solve: `setTimeLimit(min(perRoundLimit 20s, remainingBudget 60s))` → `solver.solve()`. Treats `OPTIMAL`/`FEASIBLE` as success and snapshots variable values; `INFEASIBLE`/`UNKNOWN` returns failure. |
+| `snapshotSolution()` | Snapshots variable values from the latest successful solve (failed rounds do not clear it, ensuring interpretation always uses a valid solution). |
+| `remainingBudgetSeconds()` | Remaining seconds in the total budget `STACKING_BOND_TOTAL_TIME_LIMITS`. |
 
-**ModelIndex.buildIndex()**：机台集/group/freeLayer 列表、天数数组 `days[0..T-1]`、负载上界 `maxLoadBound = 总片数+1`。
+**`ModelIndex.buildIndex()`**: Machine set, group/freeLayer lists, day array `days[0..T-1]`, and load upper bound `maxLoadBound = totalWafers + 1`.
 
-**ModelVariables.buildVariables()**（全部变量）：
+**`ModelVariables.buildVariables()`** (all variables):
 
-| 函数 | 变量 | 键 | 说明 |
+| Method | Variable | Key | Description |
 |---|---|---|---|
-| `buildXVars()` | X_ikj（Bool） | `lotId,groupId,eqpId` | 未绑 group × 候选机台；**已绑 group 唯一候选直接加约束固定 X=1**（=设计文档约束4） |
-| `buildYVars()` | Y_ilj（Bool） | `lotId,layerId,eqpId` | free layer × 候选机台 |
-| `buildLVars()` | L_ijt（Int[0,上界]） | `lotId,eqpId,t` | **稀疏**：仅系数>0 的 (i,j,t) |
-| `buildLJtVars()` | L_jt（Int） | `eqpId,t` | **稠密**：全机台×全天（空闲机台 0 负载计入 min/max） |
-| `buildAuxVars()` | o1Max/o1Min/peak/dayMax[t]/dayMin[t] | — | 目标线性化辅助变量 |
+| `buildXVars()` | $X_{ikj}$ (Bool) | `lotId,groupId,eqpId` | Unbound group × candidate machine; **for bound groups, the single candidate is fixed via constraint $X = 1$** (design doc Constraint 4). |
+| `buildYVars()` | $Y_{ilj}$ (Bool) | `lotId,layerId,eqpId` | Free layer × candidate machine. |
+| `buildLVars()` | $L_{ijt}$ (Int $[0, \text{ub}]$) | `lotId,eqpId,t` | **Sparse**: created only for $(i,j,t)$ with positive coefficient. |
+| `buildLJtVars()` | $L_{jt}$ (Int) | `eqpId,t` | **Dense**: all machines × all days (idle machines contribute $0$ to min/max). |
+| `buildAuxVars()` | `o1Max`, `o1Min`, `peak`, `dayMax[t]`, `dayMin[t]` | — | Auxiliary variables for objective linearization. |
 
-**ModelRules**（约束，MPSolver 无 addExactlyOne/addImplication，用 MPConstraint 表达）：
+**`ModelRules`** (constraints; since `MPSolver` has no `addExactlyOne`/`addImplication`, expressed via `MPConstraint`):
 
-| 函数 | 数学表达 | 实现 |
+| Method | Mathematical Expression | Implementation |
 |---|---|---|
-| `oneGroupExactlyOneEqp()` | Σ_j X_ikj = 1 | `makeConstraint(1,1)` + 各候选 `setCoefficient(x,1)` |
-| `oneFreeLayerExactlyOneEqp()` | Σ_j Y_ilj = 1 | 同上对 Y |
-| `loadDefinition()` | L_ijt = Σ WaferCount·X + Σ WaferCount·Y；L_jt = Σ_i L_ijt | `makeConstraint(0,0)` 等式；无贡献的 (j,t) 固定 L_jt=0 防变量游离 |
+| `oneGroupExactlyOneEqp()` | $\sum_j X_{ikj} = 1$ | `makeConstraint(1, 1)` + `setCoefficient(x, 1)` for each candidate. |
+| `oneFreeLayerExactlyOneEqp()` | $\sum_j Y_{ilj} = 1$ | Same as above for $Y$. |
+| `loadDefinition()` | $L_{ijt} = \sum \text{WaferCount} \cdot X + \sum \text{WaferCount} \cdot Y$; $L_{jt} = \sum_i L_{ijt}$ | `makeConstraint(0, 0)` equality; $(j,t)$ with no contributors fixes $L_{jt} = 0$ to prevent free variables. |
 
-**ModelObjectives**（三轮目标 + 上界约束）：
+**`ModelObjectives`** (3-round objectives + upper-bound constraints):
 
-| 函数 | 目标表达式 | 说明 |
+| Method | Objective Expression | Description |
 |---|---|---|
-| `buildObjectiveAux()` | o1Max ≥ Σ_t L_jt ∀j；o1Min ≤ Σ_t L_jt ∀j；peak ≥ L_jt；dayMax[t] ≥ L_jt；dayMin[t] ≤ L_jt | min/max 线性化，一次建好 |
-| `objOverallBalance()` | **O1** = min (o1Max − o1Min) | `objective().clear()` 后重设系数（MPSolver 目标可反复修改） |
-| `objPeakLoad()` | **O2** = min peak | |
-| `objDailyBalance()` | **O3** = min Σ_t (dayMax[t] − dayMin[t]) | |
-| `o1UpperBoundConstraint(ub)` | (o1Max−o1Min) ≤ o1\* | Round1 最优值固定，实现 lexicographic |
-| `o2UpperBoundConstraint(ub)` | peak ≤ o2\* | Round2 最优值固定 |
+| `buildObjectiveAux()` | $\text{o1Max} \ge \sum_t L_{jt} \;\forall j$; $\text{o1Min} \le \sum_t L_{jt} \;\forall j$; $\text{peak} \ge L_{jt}$; $\text{dayMax}[t] \ge L_{jt}$; $\text{dayMin}[t] \le L_{jt}$ | min/max linearization, built once. |
+| `objOverallBalance()` | **O1** $= \min (\text{o1Max} - \text{o1Min})$ | Calls `objective().clear()` and resets coefficients (`MPSolver` objective is reusable). |
+| `objPeakLoad()` | **O2** $= \min \text{peak}$ | |
+| `objDailyBalance()` | **O3** $= \min \sum_t (\text{dayMax}[t] - \text{dayMin}[t])$ | |
+| `o1UpperBoundConstraint(ub)` | $(\text{o1Max} - \text{o1Min}) \le o_1^*$ | Locks Round 1 optimal bound for lexicographic ordering. |
+| `o2UpperBoundConstraint(ub)` | $\text{peak} \le o_2^*$ | Locks Round 2 optimal bound. |
 
-### 阶段3：解解释 `engine/ModelSolutions.java`
+### Stage 3: Solution Interpretation `engine/ModelSolutions.java`
 
-| 函数 | 说明 |
+| Method | Description |
 |---|---|
-| `interpretSolutions()` | 总入口：赋值回写 → 主表行 → 负载行 → 统计日志 |
-| `interpretAssignments()` | 遍历 xVars/yVars，`solutionValue() > 0.5` 判 1，回写 `assignedEqpByGroup/assignedEqpByFreeLayer` |
-| `groupStatusMap()` | 状态规则（见下图） |
-| `buildBondRows()` | 每 (机台, 等值负载段) 一行（=UI_STACKING_BOND_DAY_LOAD 行形状）：(机台,天) 跨 lot 聚合分项负载 → 相邻等值天合并，HAS_NEW_SEGMENT 标段首 |
-| `buildLoadRows()` | 每 (段, 机台) 一行（=UI_STACKING_BOND_BIND_DETAIL 行形状）：主机台/投影机台行（承载段负载）+ 其余候选机台行；startTime/endTime=段起止加工时间；status 存英文码 |
-| `anchorDate()` | 日期锚点 = 入参 schedulingTime（缺省当前时间）所在日零点 |
-| `logSolutionStats()` | 从稠密 L_jt 解值反算 O1/O2/O3 实际值并打日志 |
+| `interpretSolutions()` | Entry point: assignment write-back → main table rows → load rows → summary stats log. |
+| `interpretAssignments()` | Iterates `xVars`/`yVars`; `solutionValue() > 0.5` is treated as `1`, writing back `assignedEqpByGroup`/`assignedEqpByFreeLayer`. |
+| `groupStatusMap()` | Status assignment rules (see flowchart above). |
+| `buildBondRows()` | One row per (eqp, equal-load segment), shaped as `UI_STACKING_BOND_DAY_LOAD`: aggregates (eqp, day) load across lots → merges adjacent equal-load days; `HAS_NEW_SEGMENT` marks the start of each segment. |
+| `buildLoadRows()` | One row per (segment, eqp), shaped as `UI_STACKING_BOND_BIND_DETAIL`: primary/projected machine row (carrying segment load) + remaining candidate machine rows; `startTime`/`endTime` = segment processing start/end times; `status` stored as English code. |
+| `anchorDate()` | Date anchor = midnight of the input `schedulingTime` date (defaults to current time). |
+| `logSolutionStats()` | Recomputes actual O1/O2/O3 values from the dense $L_{jt}$ solution and logs them. |
 
-### 阶段4：结果落库 `application/StackingBondUiTableWriter.java`
+### Stage 4: Result Persistence `application/StackingBondUiTableWriter.java`
 
-`RESULT_STACKING_BOND` / `RESULT_STACKING_BOND_LOAD` 两张算法结果中间表已取消；结果行在阶段3 由 ModelSolutions 直接按两张 UI 展示表行形状生成，**落库侧不再做转换**。
+The two intermediate algorithm result tables (`RESULT_STACKING_BOND` / `RESULT_STACKING_BOND_LOAD`) have been retired. Result rows are generated directly in the UI display table row shape by `ModelSolutions` in Stage 3, so **no transformation is performed on the persistence side**.
 
-| 函数 | 说明 |
+| Method | Description |
 |---|---|
-| `write(message)` | `@Transactional(rollbackFor=Exception.class)`；仅补列（SCHEDULING_TIME、STAGE/STEP 由消息 lot 元数据补全、审计字段）后按 SCHEDULING_TIME 先删后插落库；空列表 guard |
-| 调用方式一（direct） | `stacking.bond.result.mode=direct`：算法模型内直接调用（算法模块可依赖 fso-commons mapper） |
-| 调用方式二（message，默认） | 算法发布结果消息，fso-job `MergeStackingBondUiListener` 仅委托 `uiTableWriter.write(message)` |
+| `write(message)` | `@Transactional(rollbackFor = Exception.class)`; only fills supplementary columns (`SCHEDULING_TIME`, `STAGE`/`STEP` from message lot metadata, audit fields), then deletes by `SCHEDULING_TIME` and inserts. Includes empty-list guard. |
+| Mode 1 (`direct`) | `stacking.bond.result.mode=direct`: invoked directly inside the algorithm model (algorithm module may depend on `fso-commons` mappers). |
+| Mode 2 (`message`, default) | Algorithm publishes a result message; `fso-job`'s `MergeStackingBondUiListener` simply delegates to `uiTableWriter.write(message)`. |
 
 ---
 
-## 数学模型与代码对应表
+## Mathematical Model and Code Mapping
 
-| 设计文档符号 | 含义 | 代码位置 |
+| Design Doc Symbol | Meaning | Code Location |
 |---|---|---|
-| i, k, l, m, j, t | Lot / group / free layer / group 内 layer / Eqp / Day | `StackingBondGroupKey`、`StackingBondFreeLayerKey`、layer 入参、`eqpIds`、`days[]` |
-| T = max(30, max CT) | 推演周期 | `StackingBondInputData.horizonDays`（前处理算，T = max(30, max CT) 不设上限）→ `ObjectLoader.normalizeHorizon` 兜底下限 |
-| CycleTime_ikm / StackRemain / FreeCT / FreeRemain | CT 与剩余 CT | `StackingBondLayerInput.cycleTimeMinutes/remainCtMinutes`、`FreeLayerInput` 同构 |
-| WaferCount_ikmt（跨天分割） | 各天片数 | `dayWaferCounts`（前处理产物）→ `ObjectLoader.groupDayWafer/freeLayerDayWafer` |
-| X_ikj | group 分配机台 | `ModelVariables.buildXVars()`，键 `lotId,groupId,eqpId` |
-| Y_ilj | free layer 分配机台 | `ModelVariables.buildYVars()` |
-| L_ijt / L_jt | lot 日负载 / 机台日负载 | `buildLVars()`（稀疏）/ `buildLJtVars()`（稠密）；等式在 `ModelRules.loadDefinition()` |
-| 约束① ΣX=1 / ② ΣY=1 | 唯一性 | `ModelRules.oneGroupExactlyOneEqp()` / `oneFreeLayerExactlyOneEqp()` |
-| 约束④ 已绑 X_ikj0=1 | 已绑固定 | `ModelVariables.buildXVars()` 内对 bound group `makeConstraint(1,1)` |
-| O1 / O2 / O3 | 全线 / 峰值 / 每日负载均衡 | `ModelObjectives.objOverallBalance/objPeakLoad/objDailyBalance`；分层求解在 `StackingBondEngine.run()` 三轮 |
-| 出参（最早决策 group 接入 runpath） | 本次决策行 | `ModelSolutions.groupStatusMap()` + `UI_STACKING_BOND_BIND_DETAIL.STATUS='decision' AND IS_PRIMARY=1` |
+| $i, k, l, m, j, t$ | Lot / group / free layer / layer in group / Eqp / Day | `StackingBondGroupKey`, `StackingBondFreeLayerKey`, layer input, `eqpIds`, `days[]` |
+| $T = \max(30, \max \text{CT})$ | Planning horizon | `StackingBondInputData.horizonDays` (computed in preprocessing, no upper limit) → `ObjectLoader.normalizeHorizon` floor |
+| $\text{CycleTime}_{ikm}$ / `StackRemain` / `FreeCT` / `FreeRemain` | CT and remaining CT | `StackingBondLayerInput.cycleTimeMinutes/remainCtMinutes`, `FreeLayerInput` (same shape) |
+| $\text{WaferCount}_{ikmt}$ (cross-day split) | Wafer counts per day | `dayWaferCounts` (from preprocessing) → `ObjectLoader.groupDayWafer/freeLayerDayWafer` |
+| $X_{ikj}$ | Group machine assignment | `ModelVariables.buildXVars()`, key `lotId,groupId,eqpId` |
+| $Y_{ilj}$ | Free layer machine assignment | `ModelVariables.buildYVars()` |
+| $L_{ijt}$ / $L_{jt}$ | Lot daily load / machine daily load | `buildLVars()` (sparse) / `buildLJtVars()` (dense); equality in `ModelRules.loadDefinition()` |
+| Constraint ① $\sum X = 1$ / ② $\sum Y = 1$ | Assignment uniqueness | `ModelRules.oneGroupExactlyOneEqp()` / `oneFreeLayerExactlyOneEqp()` |
+| Constraint ④ Bound $X_{ikj_0} = 1$ | Fix bound groups | `makeConstraint(1, 1)` on bound groups inside `ModelVariables.buildXVars()` |
+| O1 / O2 / O3 | Overall / peak / daily load balance | `ModelObjectives.objOverallBalance/objPeakLoad/objDailyBalance`; 3-round solve in `StackingBondEngine.run()` |
+| Output (earliest decision group to runpath) | Current decision row | `ModelSolutions.groupStatusMap()` + `UI_STACKING_BOND_BIND_DETAIL.STATUS='decision' AND IS_PRIMARY=1` |
 
 ---
 
-## 关键业务规则
+## Key Business Rules
 
-1. **可绑机台**（前处理职责，接口已定义）：首层查 `LITHO_RETICLE_FIRST_LAYER_USER_CONFIG` ∩ RUNPATH；非首层查 `LOT_VERTICAL_CONTROL`（**匹配不到绑定机台 → 该 layer 按 free layer 输出**，仍走 group 内 free layer 的 PRE_TOOL 规则，不再并入 group 段）；free layer 分 PS/SN 两条规则；group 内 free layer 按 PRE_TOOL + PARA_ENABLE 查 `LITHO_PE_SETUP_RUNPATH_CONFIG`。
-2. **跨天分割**：CT 跨天时按各天占用比例**累计向下取整、余数归末日**（整数片数且总和不变，引擎不做缩放）。
-3. **机台全集派生**：eqpIds = 所有 group 与 free layer 可选机台的并集（不由入参指定）；L_jt 按该全集稠密构建，无负载机台以 0 参与 max/min。
-4. **每 lot 至多一个"本次决策"**：按输入顺序（工艺顺序）第一个未绑 group；全已绑则无该状态行。
-5. **lexicographic 容错**：第 2/3 轮理论上不可能不可行（上界为前轮 incumbent 实现值），若发生则回退保留上一轮解继续落库。
-6. **求解超时**：FEASIBLE（超时未证最优）轮仍用 incumbent 值作上界，后续轮必可行。
+1. **Bindable machines** *(preprocessing responsibility, interface defined)*:
+   - First layer: query `LITHO_RETICLE_FIRST_LAYER_USER_CONFIG` $\cap$ `RUNPATH`.
+   - Non-first layer: query `LOT_VERTICAL_CONTROL` (**if no bound machine matches, output the layer as a free layer**; it still follows the in-group free-layer `PRE_TOOL` rule and is no longer merged into the group segment).
+   - Free layer: two separate rules for `PS` / `SN`.
+   - In-group free layer: query `LITHO_PE_SETUP_RUNPATH_CONFIG` by `PRE_TOOL` + `PARA_ENABLE`.
+2. **Cross-day splitting**: When CT spans multiple days, wafer counts are split by each day's occupancy ratio using **cumulative floor rounding with the remainder assigned to the last day** (integer wafer counts preserving the exact total; the engine performs no scaling).
+3. **Derived machine universe**: `eqpIds` is the union of candidate machines across all groups and free layers (not passed in separately). $L_{jt}$ is built densely over this universe so idle machines participate in `max`/`min` with load $0$.
+4. **At most one `"decision"` per lot**: The first unbound group in input order (process order). If all groups are already bound, no `"decision"` row is emitted for that lot.
+5. **Lexicographic fault tolerance**: Rounds 2 and 3 are theoretically always feasible (bounded by the previous round's incumbent). If a failure still occurs, the solver rolls back to the previous round's solution and proceeds to persistence.
+6. **Solver timeout**: Rounds ending in `FEASIBLE` (time limit reached before proving optimality) still pass their incumbent value as the upper bound, ensuring subsequent rounds remain feasible.
 
-## 配置项（环境变量，`common/StackingBondConfig.java`）
+---
 
-| 环境变量 | 默认 | 说明 |
+## Configuration Items
+
+### Environment Variables (`common/StackingBondConfig.java`)
+
+| Environment Variable | Default | Description |
 |---|---|---|
-| `STACKING_BOND_SOLVER` | SCIP | MIP 后端（备选 CBC） |
-| `STACKING_BOND_TIME_LIMITS` | 20 | 单轮求解上限（秒） |
-| `STACKING_BOND_TOTAL_TIME_LIMITS` | 60 | 三轮总预算（秒） |
-| （无上限配置项） | — | 推演周期 T = max(30, max CT)：只有下限 30（`STACKING_BOND_MIN_HORIZON` 常量），不设上限 |
+| `STACKING_BOND_SOLVER` | `SCIP` | MIP backend (alternative: `CBC`) |
+| `STACKING_BOND_TIME_LIMITS` | `20` | Per-round solve time limit (seconds) |
+| `STACKING_BOND_TOTAL_TIME_LIMITS` | `60` | Total time budget across all 3 rounds (seconds) |
+| *(no upper-limit config)* | — | Horizon $T = \max(30, \max \text{CT})$: only has a floor of `30` (`STACKING_BOND_MIN_HORIZON` constant), no upper limit |
 
-Spring 配置（`fso-starter` application-*.yml）：`stacking.bond.result.mode` = `direct`（算法内直接写 UI 两表）/ `message`（默认，发消息由 fso-job 监听写库）。
+### Spring Configuration (`fso-starter` `application-*.yml`)
 
-## 与 Litho 主排程的接入
+- `stacking.bond.result.mode`:
+  - `direct`: write both UI tables directly inside the algorithm module.
+  - `message` *(default)*: publish a result message for `fso-job` to listen and persist.
 
-- 接入点：`fso-model/.../data/litho/runpath/RunPathData.getData()`（现为空壳）。
-- 契约：前处理实现时查询 `UI_STACKING_BOND_BIND_DETAIL` 中 `STATUS='decision' AND IS_PRIMARY=1 AND IS_DELETE=0 AND MODEL_VERSION=当前版本` 的行，映射为 runpath 机台候选约束喂给 Litho 排程。
-- 本算法模块不改动 RunPathData，仅登记该契约（见 `StackingBondPreprocessor` Javadoc）。
+---
 
-## 测试
+## Integration with Litho Master Scheduling
 
-当前仓库暂无 stackingbond 单测（依赖内网私有仓库无法离线 `mvn` 构建），本地以 IDE 静态诊断 + 内网构建验证。
+- **Integration point**: `fso-model/.../data/litho/runpath/RunPathData.getData()` (currently a stub).
+- **Contract**: During preprocessing, query rows from `UI_STACKING_BOND_BIND_DETAIL` where `STATUS='decision' AND IS_PRIMARY=1 AND IS_DELETE=0 AND MODEL_VERSION=<current version>`, and map them into runpath candidate-machine constraints fed to Litho scheduling.
+- This algorithm module does not modify `RunPathData`; it only documents this contract (see `StackingBondPreprocessor` Javadoc).
 
-### 测试接口（`fso-web` `TestController`）
+---
 
-| 接口 | 说明 |
+## Testing
+
+The repository currently has no unit tests for `stackingbond` (offline `mvn` builds cannot access the internal private Maven repository). Local verification uses IDE static diagnostics plus internal CI builds.
+
+### Test Endpoints (`fso-web` `TestController`)
+
+| Endpoint | Description |
 |---|---|
-| `POST /fso/test/stackingBond` | 仅跑前处理，返回 `StackingBondInputData` |
-| `POST /fso/test/stackingBond/full` | 前处理 + MIP 求解，返回 `bondRows` / `loadRows`（不写 UI 两表） |
-| `POST /fso/test/setRunPath` | 设置进程内 runpath 缓存（body 为 `List<RunPathData>`） |
+| `POST /fso/test/stackingBond` | Runs preprocessing only; returns `StackingBondInputData`. |
+| `POST /fso/test/stackingBond/full` | Runs preprocessing + MIP solve; returns `bondRows` / `loadRows` (does not write UI tables). |
+| `POST /fso/test/setRunPath` | Sets the in-process runpath cache (request body is `List<RunPathData>`). |
 
-公共参数：`capability`（默认 `Y-RSM-FE`）、`model`（默认 `stackingBond`）、`scene`（默认 `default`）。
+**Common parameters**: `capability` (default `Y-RSM-FE`), `model` (default `stackingBond`), `scene` (default `default`).
 
-- `/fso/test/stackingBond` 额外支持 `lotId`，传了只返回该 lot 的前处理结果。
-- `/fso/test/stackingBond/full` 额外支持 `includeInput=true`，响应中附带前处理入参。
-- runpath 可先调 `/fso/test/setRunPath` 设置，也可直接在请求 body 传 `List<RunPathData>`；为空时 20 步内的 layer 取不到机台会被跳过。
+- `/fso/test/stackingBond` also accepts `lotId`; if supplied, returns preprocessing output only for that lot.
+- `/fso/test/stackingBond/full` also accepts `includeInput=true` to include preprocessing input in the response.
+- Runpath data can either be pre-loaded via `/fso/test/setRunPath` or passed directly in the request body as `List<RunPathData>`. When empty, layers within 20 steps cannot obtain candidate machines and will be skipped.
 
-示例：
+**Example**:
 
 ```bash
 curl -X POST 'http://localhost:8080/fso/test/stackingBond/full?capability=Y-RSM-FE&includeInput=true' \
@@ -259,4 +285,4 @@ curl -X POST 'http://localhost:8080/fso/test/stackingBond/full?capability=Y-RSM-
   -d '[{"product":"P1","productVersion":"V1","plan":"PLAN1","planVersion":"V1","stepId":"S1","stepSeq":"10","eqpId":"E1","capability":"Y-RSM-FE"}]'
 ```
 
-响应字段：`status`、`modelVersion`、`schedulingTime`、`horizonDays`、`bondRows`、`loadRows`，`includeInput=true` 时额外含 `input`。
+**Response fields**: `status`, `modelVersion`, `schedulingTime`, `horizonDays`, `bondRows`, `loadRows`, plus `input` when `includeInput=true`.
