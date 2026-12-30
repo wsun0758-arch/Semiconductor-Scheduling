@@ -124,7 +124,7 @@ public class CpModelBase {
             );
             throw e;
         }
-        // Inferred ending after PDF page 24.
+       
         return isSolved;
     }
 }
